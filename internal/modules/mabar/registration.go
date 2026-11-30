@@ -961,13 +961,32 @@ func (s *Service) ApproveCancellation(c *fiber.Ctx) error {
 		SELECT id::text, is_member FROM attendances
 		WHERE session_id = $1 AND player_id = $2`, id, playerID).Scan(&attID, &isMember)
 	if err == nil {
-		newStatus := "CANCELLED"
 		if isMember {
-			newStatus = "NOT_LISTED"
+			// Mark as ABSENT and transfer the member slot to non-members
+			_, _ = tx.Exec(c.Context(), `
+				UPDATE attendances SET status = 'ABSENT', cancelled_at = now()
+				WHERE id = $1`, attID)
+
+			_, _ = tx.Exec(c.Context(), `
+				INSERT INTO absent (session_id, player_id) VALUES ($1, $2)
+				ON CONFLICT DO NOTHING`, id, playerID)
+
+			var maxMembers, maxNonMembers int
+			if err := tx.QueryRow(c.Context(), `
+				SELECT max_members, max_non_members FROM mabar_sessions
+				WHERE id = $1 FOR UPDATE`, id).Scan(&maxMembers, &maxNonMembers); err == nil {
+				if newMax, newNonMax, ok := transferMemberSlot(maxMembers, maxNonMembers); ok {
+					_, _ = tx.Exec(c.Context(), `
+						UPDATE mabar_sessions
+						SET max_members = $2, max_non_members = $3, updated_at = now()
+						WHERE id = $1`, id, newMax, newNonMax)
+				}
+			}
+		} else {
+			_, _ = tx.Exec(c.Context(), `
+				UPDATE attendances SET status = 'CANCELLED', cancelled_at = now()
+				WHERE id = $1`, attID)
 		}
-		_, _ = tx.Exec(c.Context(), `
-			UPDATE attendances SET status = $1, cancelled_at = now()
-			WHERE id = $2`, newStatus, attID)
 	}
 
 	// AUTO-FILL FROM WAITING LIST
