@@ -21,6 +21,7 @@ import (
 	"github.com/pb-kecebong/backend/internal/modules/player"
 	"github.com/pb-kecebong/backend/internal/modules/report"
 	"github.com/pb-kecebong/backend/internal/modules/venue"
+	"github.com/pb-kecebong/backend/internal/notify"
 	"github.com/pb-kecebong/backend/internal/storage"
 )
 
@@ -53,6 +54,10 @@ func Run(cfg config.Config) {
 
 	storageSvc := storage.New(cfg)
 	periodSvc := period.NewService(pool, storageSvc)
+	tgNotifier := notify.NewTelegram(cfg)
+	if tgNotifier.Enabled() {
+		log.Printf("telegram open-play notifier enabled")
+	}
 
 	// Background ticker for expiring stale unsubmitted WAITING_PAYMENT payments.
 	go func() {
@@ -75,7 +80,7 @@ func Run(cfg config.Config) {
 		Dashboard:  dashboard.NewService(pool),
 		Finance:    financemod.NewService(pool),
 		Inventory:  inventory.NewService(pool),
-		Mabar:      mabar.NewService(pool),
+		Mabar:      mabar.NewServiceWithNotifier(pool, tgNotifier, cfg.PublicAppURL),
 		MatchMaker: matchmaker.NewService(pool, cfg),
 		OpenPlay:   openplay.NewService(pool),
 		Period:     periodSvc,
@@ -93,4 +98,7 @@ func Run(cfg config.Config) {
 
 	<-ctx.Done()
 	_ = app.ShutdownWithTimeout(10 * time.Second)
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer flushCancel()
+	tgNotifier.Close(flushCtx)
 }

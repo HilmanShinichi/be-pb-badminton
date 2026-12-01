@@ -44,6 +44,11 @@ type Config struct {
 	S3SecretKey string
 	S3PublicURL string
 	UploadDir   string
+	// Telegram Bot notifications (optional)
+	TelegramBotToken string
+	TelegramChatID   string
+	TelegramThreadID string
+	PublicAppURL     string
 }
 
 // LoadDotEnv reads KEY=VALUE lines from path into the environment. Existing
@@ -96,8 +101,12 @@ func Load() Config {
 		S3Bucket:        env("S3_BUCKET", "payment-proofs"),
 		S3AccessKey:     env("S3_ACCESS_KEY", ""),
 		S3SecretKey:     env("S3_SECRET_KEY", ""),
-		S3PublicURL:     env("S3_PUBLIC_URL", ""),
-		UploadDir:       env("UPLOAD_DIR", "./uploads"),
+		S3PublicURL:      env("S3_PUBLIC_URL", ""),
+		UploadDir:        env("UPLOAD_DIR", "./uploads"),
+		TelegramBotToken: env("TELEGRAM_BOT_TOKEN", ""),
+		TelegramChatID:   env("TELEGRAM_CHAT_ID", ""),
+		TelegramThreadID: env("TELEGRAM_THREAD_ID", ""),
+		PublicAppURL:     strings.TrimRight(env("PUBLIC_APP_URL", ""), "/"),
 	}
 }
 

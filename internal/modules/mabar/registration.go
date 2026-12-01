@@ -1,7 +1,10 @@
 package mabar
 
 import (
+	"context"
 	"fmt"
+	"html"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -625,6 +628,10 @@ func (s *Service) RegisterOpenPlay(c *fiber.Ctx) error {
 		return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not commit registration.")
 	}
 
+	s.notifyOpenPlayAsync(id, targetPlayerID, func(d openPlayNotificationData) string {
+		return formatTelegramJoinMessage(d, isMember, assignedStatus)
+	})
+
 	return httpx.OK(c, http.StatusOK, openPlayRegisterResult{
 		Status:   assignedStatus,
 		IsMember: isMember,
@@ -759,6 +766,10 @@ func (s *Service) MarkMemberAbsent(c *fiber.Ctx) error {
 		return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not commit absence.")
 	}
 
+	s.notifyOpenPlayAsync(sessionID, in.PlayerID, func(d openPlayNotificationData) string {
+		return formatTelegramAbsentMessage(d)
+	})
+
 	return httpx.OK(c, http.StatusOK, fiber.Map{
 		"message": "Absence recorded and one slot transferred to non-members.",
 	})
@@ -832,6 +843,11 @@ func (s *Service) SubmitCancellation(c *fiber.Ctx) error {
 		if err := tx.Commit(c.Context()); err != nil {
 			return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not commit.")
 		}
+
+		s.notifyOpenPlayAsync(id, in.PlayerID, func(d openPlayNotificationData) string {
+			return formatTelegramCancelWaitingMessage(d, isMember, in.Reason)
+		})
+
 		return httpx.OK(c, http.StatusOK, fiber.Map{
 			"message": "Pembatalan antrean waiting list berhasil.",
 		})
@@ -859,6 +875,10 @@ func (s *Service) SubmitCancellation(c *fiber.Ctx) error {
 	if err := tx.Commit(c.Context()); err != nil {
 		return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not commit.")
 	}
+
+	s.notifyOpenPlayAsync(id, in.PlayerID, func(d openPlayNotificationData) string {
+		return formatTelegramCancelPendingMessage(d, isMember, in.Reason)
+	})
 
 	return httpx.OK(c, http.StatusOK, fiber.Map{
 		"message": "Pengajuan pembatalan berhasil dikirim. Menunggu verifikasi admin.",
@@ -1016,6 +1036,10 @@ func (s *Service) ApproveCancellation(c *fiber.Ctx) error {
 		return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not commit approval.")
 	}
 
+	s.notifyOpenPlayAsync(id, playerID, func(d openPlayNotificationData) string {
+		return formatTelegramCancelApprovedMessage(d, isMember, promotedPlayer)
+	})
+
 	resp := fiber.Map{
 		"message": "Pembatalan disetujui.",
 	}
@@ -1044,19 +1068,278 @@ func (s *Service) RejectCancellation(c *fiber.Ctx) error {
 	var in rejectCancellationInput
 	_ = httpx.Decode(c, &in)
 
-	tag, err := s.db.Exec(c.Context(), `
+	var playerID string
+	err := s.db.QueryRow(c.Context(), `
 		UPDATE mabar_cancellations
 		SET status = 'REJECTED', admin_notes = $3, reviewed_at = now(), updated_at = now()
-		WHERE id = $1 AND session_id = $2 AND status = 'PENDING'`,
-		cancellationID, id, in.AdminNotes)
+		WHERE id = $1 AND session_id = $2 AND status = 'PENDING'
+		RETURNING player_id::text`,
+		cancellationID, id, in.AdminNotes).Scan(&playerID)
 	if err != nil {
+		if err == pgx.ErrNoRows {
+			return httpx.NotFound("Cancellation request not found or already reviewed.")
+		}
 		return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not reject cancellation.")
 	}
-	if tag.RowsAffected() == 0 {
-		return httpx.NotFound("Cancellation request not found or already reviewed.")
+
+	var isMember bool
+	_ = s.db.QueryRow(c.Context(), `
+		SELECT COALESCE(is_member, false)
+		FROM attendances
+		WHERE session_id = $1 AND player_id = $2`, id, playerID).Scan(&isMember)
+
+	adminNotes := ""
+	if in.AdminNotes != nil {
+		adminNotes = strings.TrimSpace(*in.AdminNotes)
 	}
+	s.notifyOpenPlayAsync(id, playerID, func(d openPlayNotificationData) string {
+		return formatTelegramCancelRejectedMessage(d, isMember, adminNotes)
+	})
 
 	return httpx.OK(c, http.StatusOK, fiber.Map{
 		"message": "Pembatalan ditolak.",
 	})
+}
+
+type openPlayNotificationData struct {
+	SessionID    string
+	SessionDate  string
+	PeriodName   string
+	VenueName    string
+	PlayerName   string
+	Quotas       RegistrationQuotas
+	PublicAppURL string
+}
+
+func (s *Service) notifyOpenPlayAsync(sessionID, playerID string, build func(openPlayNotificationData) string) {
+	if s == nil || s.notifier == nil || !s.notifier.Enabled() {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		data, err := s.loadOpenPlayNotificationData(ctx, sessionID, playerID)
+		if err != nil {
+			log.Printf("open play notify: failed to load snapshot for session %s: %v", sessionID, err)
+			return
+		}
+		msg := build(data)
+		if strings.TrimSpace(msg) != "" {
+			s.notifier.SendHTML(msg)
+		}
+	}()
+}
+
+func (s *Service) loadOpenPlayNotificationData(ctx context.Context, sessionID, playerID string) (openPlayNotificationData, error) {
+	var data openPlayNotificationData
+	data.SessionID = sessionID
+	data.PublicAppURL = s.publicAppURL
+
+	var periodName, venueName *string
+	var opensAt, memberClosesAt, closesAt *time.Time
+	var maxMembers, maxNonMembers, maxWaitingList int
+
+	err := s.db.QueryRow(ctx, `
+		SELECT s.date::text, p.name, v.name,
+		       s.registration_opens_at, s.member_registration_closes_at, s.registration_closes_at,
+		       s.max_members, s.max_non_members, s.max_waiting_list
+		FROM mabar_sessions s
+		LEFT JOIN membership_periods p ON p.id = s.period_id
+		LEFT JOIN venues v ON v.id = s.venue_id
+		WHERE s.id = $1`, sessionID).Scan(
+		&data.SessionDate, &periodName, &venueName,
+		&opensAt, &memberClosesAt, &closesAt,
+		&maxMembers, &maxNonMembers, &maxWaitingList,
+	)
+	if err != nil {
+		return data, err
+	}
+	if periodName != nil {
+		data.PeriodName = *periodName
+	}
+	if venueName != nil {
+		data.VenueName = *venueName
+	}
+
+	if err := s.db.QueryRow(ctx, `SELECT name FROM players WHERE id = $1`, playerID).Scan(&data.PlayerName); err != nil {
+		data.PlayerName = "Pemain"
+	}
+
+	var memberCount, nonMemberCount, waitingCount int
+	_ = s.db.QueryRow(ctx, `
+		SELECT COUNT(*) FROM attendances
+		WHERE session_id = $1 AND is_member = true AND status IN ('LISTED', 'CONFIRMED', 'PRESENT')`, sessionID).Scan(&memberCount)
+	_ = s.db.QueryRow(ctx, `
+		SELECT COUNT(*) FROM attendances
+		WHERE session_id = $1 AND is_member = false AND status IN ('LISTED', 'CONFIRMED', 'PRESENT')`, sessionID).Scan(&nonMemberCount)
+	_ = s.db.QueryRow(ctx, `
+		SELECT COUNT(*) FROM attendances
+		WHERE session_id = $1 AND status = 'WAITING'`, sessionID).Scan(&waitingCount)
+
+	now := time.Now().UTC()
+	status := computeRegistrationStatus(opensAt, memberClosesAt, closesAt, now)
+	data.Quotas = computeRegistrationQuotas(
+		maxMembers,
+		maxNonMembers,
+		maxWaitingList,
+		memberCount,
+		nonMemberCount,
+		waitingCount,
+		status,
+		memberClosesAt,
+		now,
+	)
+
+	return data, nil
+}
+
+func participantTypeLabel(isMember bool) string {
+	if isMember {
+		return "Member"
+	}
+	return "Non-Member"
+}
+
+func formatSessionHeaderLines(d openPlayNotificationData) string {
+	dateLabel := d.SessionDate
+	if parsed, err := time.Parse("2006-01-02", d.SessionDate); err == nil {
+		months := [...]string{"Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"}
+		dateLabel = fmt.Sprintf("%02d %s %d", parsed.Day(), months[parsed.Month()-1], parsed.Year())
+	}
+
+	var meta []string
+	if strings.TrimSpace(d.PeriodName) != "" {
+		meta = append(meta, html.EscapeString(d.PeriodName))
+	}
+	if strings.TrimSpace(d.VenueName) != "" {
+		meta = append(meta, html.EscapeString(d.VenueName))
+	}
+
+	line := fmt.Sprintf("📅 Sesi: <b>%s</b>", html.EscapeString(dateLabel))
+	if len(meta) > 0 {
+		line += " (" + strings.Join(meta, " · ") + ")"
+	}
+	return line
+}
+
+func formatQuotaSummaryLines(q RegistrationQuotas) string {
+	nonMemberCap := fmt.Sprintf("%d/%d", q.NonMemberCount, q.EffectiveMaxNonMembers)
+	if q.BonusNonMemberSlots > 0 {
+		nonMemberCap += fmt.Sprintf(" (+%d bonus)", q.BonusNonMemberSlots)
+	}
+	return fmt.Sprintf(
+		"📊 Kuota: Member <b>%d/%d</b> · Non-Member <b>%s</b> · Waiting <b>%d/%d</b>",
+		q.MemberCount, q.MaxMembers,
+		nonMemberCap,
+		q.WaitingCount, q.MaxWaitingList,
+	)
+}
+
+func formatSessionLinksLine(d openPlayNotificationData) string {
+	base := strings.TrimRight(strings.TrimSpace(d.PublicAppURL), "/")
+	if base == "" || d.SessionID == "" {
+		return ""
+	}
+	openPlayURL := html.EscapeString(fmt.Sprintf("%s/open-play/%s", base, d.SessionID))
+	adminURL := html.EscapeString(fmt.Sprintf("%s/mabar/%s", base, d.SessionID))
+	return fmt.Sprintf(`🔗 <a href="%s">Halaman Open Play</a> · <a href="%s">Panel Admin</a>`, openPlayURL, adminURL)
+}
+
+func joinLines(parts ...string) string {
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if strings.TrimSpace(p) != "" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func formatTelegramJoinMessage(d openPlayNotificationData, isMember bool, assignedStatus string) string {
+	title := "🏸 <b>Open Play — Pemain Bergabung</b>"
+	statusLabel := "Terdaftar (Hadir)"
+	if assignedStatus == "WAITING" {
+		title = "⏳ <b>Open Play — Masuk Waiting List</b>"
+		statusLabel = "Waiting List"
+	}
+
+	return joinLines(
+		title,
+		formatSessionHeaderLines(d),
+		fmt.Sprintf("👤 Pemain: <b>%s</b> (%s)", html.EscapeString(d.PlayerName), participantTypeLabel(isMember)),
+		fmt.Sprintf("🏷 Status: <b>%s</b>", statusLabel),
+		formatQuotaSummaryLines(d.Quotas),
+		formatSessionLinksLine(d),
+	)
+}
+
+func formatTelegramAbsentMessage(d openPlayNotificationData) string {
+	return joinLines(
+		"🚫 <b>Open Play — Member Tidak Hadir</b>",
+		formatSessionHeaderLines(d),
+		fmt.Sprintf("👤 Member: <b>%s</b>", html.EscapeString(d.PlayerName)),
+		"🔄 1 slot Member otomatis ditransfer ke Non-Member.",
+		formatQuotaSummaryLines(d.Quotas),
+		formatSessionLinksLine(d),
+	)
+}
+
+func formatTelegramCancelWaitingMessage(d openPlayNotificationData, isMember bool, reason string) string {
+	return joinLines(
+		"↩️ <b>Open Play — Batal Waiting List</b>",
+		formatSessionHeaderLines(d),
+		fmt.Sprintf("👤 Pemain: <b>%s</b> (%s)", html.EscapeString(d.PlayerName), participantTypeLabel(isMember)),
+		fmt.Sprintf("📝 Alasan: %s", html.EscapeString(reason)),
+		formatQuotaSummaryLines(d.Quotas),
+		formatSessionLinksLine(d),
+	)
+}
+
+func formatTelegramCancelPendingMessage(d openPlayNotificationData, isMember bool, reason string) string {
+	return joinLines(
+		"⚠️ <b>Open Play — Pengajuan Pembatalan (Perlu Review)</b>",
+		formatSessionHeaderLines(d),
+		fmt.Sprintf("👤 Pemain: <b>%s</b> (%s)", html.EscapeString(d.PlayerName), participantTypeLabel(isMember)),
+		fmt.Sprintf("📝 Alasan: %s", html.EscapeString(reason)),
+		formatQuotaSummaryLines(d.Quotas),
+		formatSessionLinksLine(d),
+	)
+}
+
+func formatTelegramCancelApprovedMessage(d openPlayNotificationData, isMember bool, promotedPlayer *string) string {
+	detail := "🏷 Status akhir: <b>Cancelled</b>"
+	if isMember {
+		detail = "🔄 Status akhir: <b>Absent</b> (1 slot Member ditransfer ke Non-Member)"
+	}
+	promotedLine := ""
+	if promotedPlayer != nil && strings.TrimSpace(*promotedPlayer) != "" {
+		promotedLine = fmt.Sprintf("🔼 Auto-fill dari Waiting List: <b>%s</b>", html.EscapeString(*promotedPlayer))
+	}
+
+	return joinLines(
+		"✅ <b>Open Play — Pembatalan Disetujui</b>",
+		formatSessionHeaderLines(d),
+		fmt.Sprintf("👤 Pemain: <b>%s</b> (%s)", html.EscapeString(d.PlayerName), participantTypeLabel(isMember)),
+		detail,
+		promotedLine,
+		formatQuotaSummaryLines(d.Quotas),
+		formatSessionLinksLine(d),
+	)
+}
+
+func formatTelegramCancelRejectedMessage(d openPlayNotificationData, isMember bool, adminNotes string) string {
+	notesLine := ""
+	if strings.TrimSpace(adminNotes) != "" {
+		notesLine = fmt.Sprintf("💬 Catatan Admin: %s", html.EscapeString(adminNotes))
+	}
+
+	return joinLines(
+		"❌ <b>Open Play — Pembatalan Ditolak</b>",
+		formatSessionHeaderLines(d),
+		fmt.Sprintf("👤 Pemain: <b>%s</b> (%s)", html.EscapeString(d.PlayerName), participantTypeLabel(isMember)),
+		notesLine,
+		formatQuotaSummaryLines(d.Quotas),
+		formatSessionLinksLine(d),
+	)
 }

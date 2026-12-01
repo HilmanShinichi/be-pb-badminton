@@ -1,6 +1,7 @@
 package mabar
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -149,4 +150,88 @@ func TestIsAbsenceEligibleAttendanceStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTelegramNotificationFormatters(t *testing.T) {
+	sample := openPlayNotificationData{
+		SessionID:    "c3895f3f-0317-41ce-8b97-2112ae5bcf43",
+		SessionDate:  "2026-12-06",
+		PeriodName:   "Desember 2026",
+		VenueName:    "GOR Kecebong & Co",
+		PlayerName:   "Budi <Test>",
+		PublicAppURL: "http://localhost:5173",
+		Quotas: RegistrationQuotas{
+			MaxMembers:             20,
+			MaxNonMembers:          18,
+			EffectiveMaxNonMembers: 20,
+			BonusNonMemberSlots:    2,
+			MaxWaitingList:         3,
+			MemberCount:            18,
+			NonMemberCount:         5,
+			WaitingCount:           1,
+		},
+	}
+
+	t.Run("join present escapes html and includes links", func(t *testing.T) {
+		msg := formatTelegramJoinMessage(sample, true, "PRESENT")
+		for _, want := range []string{
+			"Pemain Bergabung",
+			"06 Des 2026",
+			"Desember 2026",
+			"GOR Kecebong &amp; Co",
+			"Budi &lt;Test&gt;",
+			"(Member)",
+			"Terdaftar (Hadir)",
+			"Member <b>18/20</b>",
+			"Non-Member <b>5/20 (+2 bonus)</b>",
+			"Waiting <b>1/3</b>",
+			"http://localhost:5173/open-play/c3895f3f-0317-41ce-8b97-2112ae5bcf43",
+			"http://localhost:5173/mabar/c3895f3f-0317-41ce-8b97-2112ae5bcf43",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("expected message to contain %q, got:\n%s", want, msg)
+			}
+		}
+	})
+
+	t.Run("join waiting non-member", func(t *testing.T) {
+		msg := formatTelegramJoinMessage(sample, false, "WAITING")
+		if !strings.Contains(msg, "Masuk Waiting List") || !strings.Contains(msg, "(Non-Member)") {
+			t.Fatalf("unexpected waiting message:\n%s", msg)
+		}
+	})
+
+	t.Run("member absent", func(t *testing.T) {
+		msg := formatTelegramAbsentMessage(sample)
+		if !strings.Contains(msg, "Member Tidak Hadir") || !strings.Contains(msg, "ditransfer ke Non-Member") {
+			t.Fatalf("unexpected absent message:\n%s", msg)
+		}
+	})
+
+	t.Run("cancel waiting and pending", func(t *testing.T) {
+		wMsg := formatTelegramCancelWaitingMessage(sample, false, "Hujan & macet")
+		if !strings.Contains(wMsg, "Batal Waiting List") || !strings.Contains(wMsg, "Hujan &amp; macet") {
+			t.Fatalf("unexpected cancel waiting message:\n%s", wMsg)
+		}
+
+		pMsg := formatTelegramCancelPendingMessage(sample, true, "Sakit <demam>")
+		if !strings.Contains(pMsg, "Perlu Review") || !strings.Contains(pMsg, "Sakit &lt;demam&gt;") {
+			t.Fatalf("unexpected cancel pending message:\n%s", pMsg)
+		}
+	})
+
+	t.Run("cancel approved with auto-fill and rejected", func(t *testing.T) {
+		promoted := "Siti & Ani"
+		aMsg := formatTelegramCancelApprovedMessage(sample, true, &promoted)
+		if !strings.Contains(aMsg, "Pembatalan Disetujui") ||
+			!strings.Contains(aMsg, "Absent") ||
+			!strings.Contains(aMsg, "Auto-fill dari Waiting List: <b>Siti &amp; Ani</b>") {
+			t.Fatalf("unexpected cancel approved message:\n%s", aMsg)
+		}
+
+		rMsg := formatTelegramCancelRejectedMessage(sample, false, "Sudah mepet jam main")
+		if !strings.Contains(rMsg, "Pembatalan Ditolak") || !strings.Contains(rMsg, "Sudah mepet jam main") {
+			t.Fatalf("unexpected cancel rejected message:\n%s", rMsg)
+		}
+	})
 }

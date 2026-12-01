@@ -17,9 +17,26 @@ import (
 	"github.com/pb-kecebong/backend/internal/httpx"
 )
 
-type Service struct{ db *pgxpool.Pool }
+type Notifier interface {
+	Enabled() bool
+	SendHTML(msg string)
+}
+
+type Service struct {
+	db           *pgxpool.Pool
+	notifier     Notifier
+	publicAppURL string
+}
 
 func NewService(db *pgxpool.Pool) *Service { return &Service{db: db} }
+
+func NewServiceWithNotifier(db *pgxpool.Pool, notifier Notifier, publicAppURL string) *Service {
+	return &Service{
+		db:           db,
+		notifier:     notifier,
+		publicAppURL: strings.TrimRight(strings.TrimSpace(publicAppURL), "/"),
+	}
+}
 
 func v64(p *int64) int64 {
 	if p == nil {
