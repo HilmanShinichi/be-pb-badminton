@@ -53,11 +53,11 @@ func Run(cfg config.Config) {
 	}
 
 	storageSvc := storage.New(cfg)
-	periodSvc := period.NewService(pool, storageSvc)
 	tgNotifier := notify.NewTelegram(cfg)
 	if tgNotifier.Enabled() {
-		log.Printf("telegram open-play notifier enabled")
+		log.Printf("telegram notifier enabled")
 	}
+	periodSvc := period.NewServiceWithNotifier(pool, storageSvc, tgNotifier, cfg.PublicAppURL)
 
 	// Background ticker for expiring stale unsubmitted WAITING_PAYMENT payments.
 	go func() {

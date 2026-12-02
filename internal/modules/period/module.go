@@ -17,13 +17,29 @@ import (
 	"github.com/pb-kecebong/backend/internal/storage"
 )
 
+type Notifier interface {
+	Enabled() bool
+	SendHTML(msg string)
+}
+
 type Service struct {
-	db      *pgxpool.Pool
-	storage storage.Storage
+	db           *pgxpool.Pool
+	storage      storage.Storage
+	notifier     Notifier
+	publicAppURL string
 }
 
 func NewService(db *pgxpool.Pool, st storage.Storage) *Service {
 	return &Service{db: db, storage: st}
+}
+
+func NewServiceWithNotifier(db *pgxpool.Pool, st storage.Storage, notifier Notifier, publicAppURL string) *Service {
+	return &Service{
+		db:           db,
+		storage:      st,
+		notifier:     notifier,
+		publicAppURL: strings.TrimRight(strings.TrimSpace(publicAppURL), "/"),
+	}
 }
 
 type Period struct {

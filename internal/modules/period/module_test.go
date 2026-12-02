@@ -1,6 +1,7 @@
 package period
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -104,4 +105,76 @@ func TestIsRegistrationDeadlinePassed(t *testing.T) {
 	if !isRegistrationDeadlinePassed(strPtr("2026-12-06T23:59:00+07:00"), now) {
 		t.Fatalf("past GMT+7 deadline must be treated as passed")
 	}
+}
+
+func TestMemberPaymentTelegramFormatters(t *testing.T) {
+	maxMembers := 16
+	expiresAt := time.Date(2026, 12, 2, 15, 30, 0, 0, time.UTC) // 22:30 WIB
+	paidAt := "2026-12-02"
+	note := "Transfer via BCA <a/n Budi>"
+	proofURL := "https://example.supabase.co/storage/v1/object/public/payment-proofs/proofs/p1/img.jpg"
+
+	sample := memberPaymentNotificationData{
+		PeriodID:       "46df01ab-d379-423d-8b68-1505abae1d45",
+		PeriodName:     "Desember 2026",
+		PlayerName:     "Budi & Co",
+		MaxMembers:     &maxMembers,
+		CurrentMembers: 12,
+		PendingCount:   2,
+		WaitingCount:   1,
+		UniqueCode:     42,
+		TotalAmount:    50042,
+		ExpiresAt:      &expiresAt,
+		PaidAt:         &paidAt,
+		Note:           &note,
+		ProofURL:       &proofURL,
+		PublicAppURL:   "http://localhost:5173",
+	}
+
+	t.Run("waiting payment message formats rupiah, wib, and links", func(t *testing.T) {
+		msg := formatTelegramMemberWaitingPaymentMessage(sample)
+		for _, want := range []string{
+			"Menunggu Pembayaran",
+			"Desember 2026",
+			"Budi &amp; Co",
+			"Rp 50.042",
+			"+042",
+			"02 Des 2026 22:30 WIB",
+			"<b>12/16</b>",
+			"Menunggu Bayar: <b>1</b>",
+			"Perlu Review: <b>2</b>",
+			"http://localhost:5173/periods/46df01ab-d379-423d-8b68-1505abae1d45",
+			"http://localhost:5173/register-member/46df01ab-d379-423d-8b68-1505abae1d45",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("expected waiting payment message to contain %q, got:\n%s", want, msg)
+			}
+		}
+	})
+
+	t.Run("pending review message includes proof link, date, and escaped note", func(t *testing.T) {
+		msg := formatTelegramMemberPendingReviewMessage(sample)
+		for _, want := range []string{
+			"Perlu Review Admin",
+			"Desember 2026",
+			"Budi &amp; Co",
+			"Rp 50.042",
+			"+042",
+			"02 Des 2026",
+			"Transfer via BCA &lt;a/n Budi&gt;",
+			proofURL,
+			"Verifikasi di Admin",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("expected pending review message to contain %q, got:\n%s", want, msg)
+			}
+		}
+	})
+
+	t.Run("relative proof url resolves with public app url", func(t *testing.T) {
+		rel := "/uploads/payment-proofs/abc.jpg"
+		if got := resolveProofAbsoluteURL(&rel, "http://localhost:5173/"); got != "http://localhost:5173/uploads/payment-proofs/abc.jpg" {
+			t.Fatalf("unexpected resolved url: %q", got)
+		}
+	})
 }

@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"html"
 	"io"
 	"log"
 	"math/big"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -439,6 +441,14 @@ func (s *Service) InitiatePayment(c *fiber.Ctx) error {
 		CreatedAt:     createdAt.Format(time.RFC3339),
 		UpdatedAt:     updatedAt.Format(time.RFC3339),
 	}
+
+	s.notifyMemberPaymentAsync(periodID, in.PlayerID, func(d memberPaymentNotificationData) string {
+		d.UniqueCode = uniqueCode
+		d.TotalAmount = totalAmount
+		d.ExpiresAt = &expiresAt
+		return formatTelegramMemberWaitingPaymentMessage(d)
+	})
+
 	return httpx.OK(c, http.StatusCreated, res)
 }
 
@@ -600,6 +610,15 @@ func (s *Service) SubmitPaymentProof(c *fiber.Ctx) error {
 		rem = 0
 	}
 	mp.RemainingSecs = rem
+
+	s.notifyMemberPaymentAsync(mp.PeriodID, mp.PlayerID, func(d memberPaymentNotificationData) string {
+		d.UniqueCode = mp.UniqueCode
+		d.TotalAmount = mp.TotalAmount
+		d.PaidAt = mp.PaidAt
+		d.Note = mp.Note
+		d.ProofURL = mp.ProofURL
+		return formatTelegramMemberPendingReviewMessage(d)
+	})
 
 	return httpx.OK(c, http.StatusOK, mp)
 }
@@ -1026,5 +1045,211 @@ func evaluateQuotaForApproval(maxMembers *int, otherMemberCount int) (canApprove
 		return false, false
 	}
 	return true, otherMemberCount+1 >= *maxMembers
+}
+
+type memberPaymentNotificationData struct {
+	PeriodID       string
+	PeriodName     string
+	PlayerName     string
+	MaxMembers     *int
+	CurrentMembers int
+	PendingCount   int
+	WaitingCount   int
+	UniqueCode     int
+	TotalAmount    int64
+	ExpiresAt      *time.Time
+	PaidAt         *string
+	Note           *string
+	ProofURL       *string
+	PublicAppURL   string
+}
+
+func (s *Service) notifyMemberPaymentAsync(periodID, playerID string, build func(memberPaymentNotificationData) string) {
+	if s == nil || s.notifier == nil || !s.notifier.Enabled() {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		data, err := s.loadMemberPaymentNotificationData(ctx, periodID, playerID)
+		if err != nil {
+			log.Printf("period payment notify: failed to load snapshot for period %s: %v", periodID, err)
+			return
+		}
+		msg := build(data)
+		if strings.TrimSpace(msg) != "" {
+			s.notifier.SendHTML(msg)
+		}
+	}()
+}
+
+func (s *Service) loadMemberPaymentNotificationData(ctx context.Context, periodID, playerID string) (memberPaymentNotificationData, error) {
+	data := memberPaymentNotificationData{
+		PeriodID:     periodID,
+		PublicAppURL: s.publicAppURL,
+	}
+
+	err := s.db.QueryRow(ctx, `
+		SELECT name, max_members
+		FROM membership_periods
+		WHERE id = $1`, periodID).Scan(&data.PeriodName, &data.MaxMembers)
+	if err != nil {
+		return data, err
+	}
+
+	if err := s.db.QueryRow(ctx, `SELECT name FROM players WHERE id = $1`, playerID).Scan(&data.PlayerName); err != nil {
+		data.PlayerName = "Pemain"
+	}
+
+	_ = s.db.QueryRow(ctx, `
+		SELECT COUNT(*) FROM memberships
+		WHERE period_id = $1 AND status <> 'WITHDRAWN'`, periodID).Scan(&data.CurrentMembers)
+	_ = s.db.QueryRow(ctx, `
+		SELECT COUNT(*) FROM membership_payments
+		WHERE period_id = $1 AND status = 'PENDING'`, periodID).Scan(&data.PendingCount)
+	_ = s.db.QueryRow(ctx, `
+		SELECT COUNT(*) FROM membership_payments
+		WHERE period_id = $1 AND status = 'WAITING_PAYMENT'`, periodID).Scan(&data.WaitingCount)
+
+	return data, nil
+}
+
+func formatRupiahID(amount int64) string {
+	sign := ""
+	if amount < 0 {
+		sign = "-"
+		amount = -amount
+	}
+	s := strconv.FormatInt(amount, 10)
+	if len(s) <= 3 {
+		return sign + "Rp " + s
+	}
+	var b strings.Builder
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+		if len(s) > rem {
+			b.WriteByte('.')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			b.WriteByte('.')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return sign + "Rp " + b.String()
+}
+
+func formatWIBDateTime(t time.Time) string {
+	wib := time.FixedZone("WIB", 7*3600)
+	local := t.In(wib)
+	months := [...]string{"Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"}
+	return fmt.Sprintf("%02d %s %d %02d:%02d WIB", local.Day(), months[local.Month()-1], local.Year(), local.Hour(), local.Minute())
+}
+
+func formatIndoDate(dateStr string) string {
+	parsed, err := time.Parse("2006-01-02", strings.TrimSpace(dateStr))
+	if err != nil {
+		return dateStr
+	}
+	months := [...]string{"Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"}
+	return fmt.Sprintf("%02d %s %d", parsed.Day(), months[parsed.Month()-1], parsed.Year())
+}
+
+func formatMemberQuotaSummary(d memberPaymentNotificationData) string {
+	slot := fmt.Sprintf("<b>%d</b> terdaftar", d.CurrentMembers)
+	if d.MaxMembers != nil && *d.MaxMembers > 0 {
+		slot = fmt.Sprintf("<b>%d/%d</b>", d.CurrentMembers, *d.MaxMembers)
+	}
+	return fmt.Sprintf(
+		"📊 Kuota Member: %s · Menunggu Bayar: <b>%d</b> · Perlu Review: <b>%d</b>",
+		slot, d.WaitingCount, d.PendingCount,
+	)
+}
+
+func formatMemberRegistrationLinks(d memberPaymentNotificationData) string {
+	base := strings.TrimRight(strings.TrimSpace(d.PublicAppURL), "/")
+	if base == "" || d.PeriodID == "" {
+		return ""
+	}
+	adminURL := html.EscapeString(fmt.Sprintf("%s/periods/%s", base, d.PeriodID))
+	publicURL := html.EscapeString(fmt.Sprintf("%s/register-member/%s", base, d.PeriodID))
+	return fmt.Sprintf(`🔗 <a href="%s">Verifikasi di Admin</a> · <a href="%s">Halaman Daftar</a>`, adminURL, publicURL)
+}
+
+func resolveProofAbsoluteURL(proofURL *string, publicAppURL string) string {
+	if proofURL == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(*proofURL)
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+		return raw
+	}
+	base := strings.TrimRight(strings.TrimSpace(publicAppURL), "/")
+	if base == "" {
+		return ""
+	}
+	if !strings.HasPrefix(raw, "/") {
+		raw = "/" + raw
+	}
+	return base + raw
+}
+
+func joinNotificationLines(parts ...string) string {
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if strings.TrimSpace(p) != "" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func formatTelegramMemberWaitingPaymentMessage(d memberPaymentNotificationData) string {
+	deadlineLine := ""
+	if d.ExpiresAt != nil {
+		deadlineLine = fmt.Sprintf("⏰ Batas Bayar: <b>%s</b>", html.EscapeString(formatWIBDateTime(*d.ExpiresAt)))
+	}
+	return joinNotificationLines(
+		"⏳ <b>Pendaftaran Member — Menunggu Pembayaran</b>",
+		fmt.Sprintf("📅 Periode: <b>%s</b>", html.EscapeString(d.PeriodName)),
+		fmt.Sprintf("👤 Pemain: <b>%s</b>", html.EscapeString(d.PlayerName)),
+		fmt.Sprintf("💳 Nominal: <b>%s</b> (kode unik <code>+%03d</code>)", html.EscapeString(formatRupiahID(d.TotalAmount)), d.UniqueCode),
+		deadlineLine,
+		formatMemberQuotaSummary(d),
+		formatMemberRegistrationLinks(d),
+	)
+}
+
+func formatTelegramMemberPendingReviewMessage(d memberPaymentNotificationData) string {
+	paidLine := ""
+	if d.PaidAt != nil && strings.TrimSpace(*d.PaidAt) != "" {
+		paidLine = fmt.Sprintf("🗓 Tanggal Transfer: <b>%s</b>", html.EscapeString(formatIndoDate(*d.PaidAt)))
+	}
+	noteLine := ""
+	if d.Note != nil && strings.TrimSpace(*d.Note) != "" {
+		noteLine = fmt.Sprintf("📝 Catatan: %s", html.EscapeString(strings.TrimSpace(*d.Note)))
+	}
+	proofLine := ""
+	if fullURL := resolveProofAbsoluteURL(d.ProofURL, d.PublicAppURL); fullURL != "" {
+		proofLine = fmt.Sprintf(`📎 <a href="%s">Lihat Bukti Transfer</a>`, html.EscapeString(fullURL))
+	}
+
+	return joinNotificationLines(
+		"🧾 <b>Pendaftaran Member — Perlu Review Admin</b>",
+		fmt.Sprintf("📅 Periode: <b>%s</b>", html.EscapeString(d.PeriodName)),
+		fmt.Sprintf("👤 Pemain: <b>%s</b>", html.EscapeString(d.PlayerName)),
+		fmt.Sprintf("💳 Nominal: <b>%s</b> (kode unik <code>+%03d</code>)", html.EscapeString(formatRupiahID(d.TotalAmount)), d.UniqueCode),
+		paidLine,
+		noteLine,
+		proofLine,
+		formatMemberQuotaSummary(d),
+		formatMemberRegistrationLinks(d),
+	)
 }
 
