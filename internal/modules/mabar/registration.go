@@ -38,6 +38,7 @@ type RegistrationSessionInfo struct {
 	Status                     string  `json:"status"` // UPCOMING, MEMBER_ONLY, OPEN, CLOSED, NOT_CONFIGURED
 	MemberRegistrationOpen     bool    `json:"member_registration_open"`
 	NonMemberRegistrationOpen  bool    `json:"non_member_registration_open"`
+	ViewCount                  int64   `json:"view_count"`
 }
 
 type RegistrationQuotas struct {
@@ -198,7 +199,8 @@ func (s *Service) GetRegistrationInfo(c *fiber.Ctx) error {
 		       s.venue_description, s.date::text, s.start_time::text, s.end_time::text,
 		       s.description, s.admin_note, s.registration_opens_at, s.member_registration_closes_at,
 		       s.registration_closes_at, s.max_members, s.max_non_members, s.max_waiting_list,
-		       s.registration_opens_at::text, s.member_registration_closes_at::text, s.registration_closes_at::text
+		       s.registration_opens_at::text, s.member_registration_closes_at::text, s.registration_closes_at::text,
+		       s.view_count
 		FROM mabar_sessions s
 		LEFT JOIN membership_periods p ON p.id = s.period_id
 		LEFT JOIN venues v ON v.id = s.venue_id
@@ -207,7 +209,7 @@ func (s *Service) GetRegistrationInfo(c *fiber.Ctx) error {
 		&sess.VenueDescription, &sess.Date, &sess.StartTime, &sess.EndTime,
 		&sess.Description, &sess.AdminNote, &opensAt, &memberClosesAt, &closesAt,
 		&sess.MaxMembers, &sess.MaxNonMembers, &sess.MaxWaitingList,
-		&opensAtStr, &memberClosesAtStr, &closesAtStr,
+		&opensAtStr, &memberClosesAtStr, &closesAtStr, &sess.ViewCount,
 	)
 	if err != nil {
 		if err == pgx.ErrNoRows {

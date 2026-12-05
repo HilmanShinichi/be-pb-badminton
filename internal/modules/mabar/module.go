@@ -79,6 +79,7 @@ type Session struct {
 	MaxWaitingList             int     `json:"max_waiting_list"`
 	AdminNote                  *string `json:"admin_note"`
 	CreatedAt                  string  `json:"created_at"`
+	ViewCount                  int64   `json:"view_count"`
 }
 
 type sessionInput struct {
@@ -110,7 +111,8 @@ const sessionCols = `s.id::text, s.type, s.period_id::text, p.name, s.venue_id::
 	s.venue_description, s.court_cost, s.pricing_mode, s.shuttlecock_price,
 	s.shuttle_pack_price, s.shuttle_units_per_pack, s.status, s.registration_opens_at::text,
 	s.member_registration_closes_at::text, s.registration_closes_at::text,
-	s.max_members, s.max_non_members, s.max_waiting_list, s.admin_note, s.created_at::text`
+	s.max_members, s.max_non_members, s.max_waiting_list, s.admin_note, s.created_at::text,
+	s.view_count`
 
 func scanSession(row pgx.Row) (Session, error) {
 	var s Session
@@ -119,7 +121,7 @@ func scanSession(row pgx.Row) (Session, error) {
 		&s.VenueDescription, &s.CourtCost, &s.PricingMode, &s.ShuttlecockPrice,
 		&s.ShuttlePackPrice, &s.ShuttleUnitsPerPack, &s.Status, &s.RegistrationOpensAt,
 		&s.MemberRegistrationClosesAt, &s.RegistrationClosesAt,
-		&s.MaxMembers, &s.MaxNonMembers, &s.MaxWaitingList, &s.AdminNote, &s.CreatedAt)
+		&s.MaxMembers, &s.MaxNonMembers, &s.MaxWaitingList, &s.AdminNote, &s.CreatedAt, &s.ViewCount)
 	return s, err
 }
 
@@ -302,6 +304,24 @@ func (s *Service) Get(c *fiber.Ctx) error {
 		return httpx.WriteAppError(c, err)
 	}
 	return httpx.OK(c, http.StatusOK, sess)
+}
+
+// RecordView increments the page view counter once per tab visit.
+func (s *Service) RecordView(c *fiber.Ctx) error {
+	id := c.Params("id")
+	if _, err := uuid.Parse(id); err != nil {
+		return httpx.WriteAppError(c, httpx.BadRequest("BAD_REQUEST", "Invalid session ID."))
+	}
+	var count int64
+	err := s.db.QueryRow(c.Context(),
+		`UPDATE mabar_sessions SET view_count = view_count + 1 WHERE id = $1 RETURNING view_count`, id).Scan(&count)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return httpx.WriteAppError(c, httpx.NotFound("Session not found."))
+		}
+		return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not record view.")
+	}
+	return httpx.OK(c, http.StatusOK, map[string]any{"view_count": count})
 }
 
 // sessionOnDateExists reports whether the period already has a session on
