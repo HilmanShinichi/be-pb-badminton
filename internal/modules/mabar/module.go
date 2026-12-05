@@ -185,14 +185,22 @@ func (s *Service) periodDateTaken(ctx context.Context, periodID, date, excludeID
 	return taken
 }
 
+// PaginatedSessions is the envelope returned when the caller sends page or
+// page_size. Without those params List keeps returning a plain array.
+type PaginatedSessions struct {
+	Items      []Session `json:"items"`
+	Page       int       `json:"page"`
+	PageSize   int       `json:"page_size"`
+	Total      int       `json:"total"`
+	TotalPages int       `json:"total_pages"`
+}
+
 func (s *Service) List(c *fiber.Ctx) error {
-	sql := `SELECT ` + sessionCols + ` FROM mabar_sessions s
-		LEFT JOIN membership_periods p ON p.id = s.period_id
-		LEFT JOIN venues v ON v.id = s.venue_id WHERE 1=1`
+	where := ` WHERE 1=1`
 	args := []any{}
 	add := func(clause string, val any) {
 		args = append(args, val)
-		sql += clause + strconv.Itoa(len(args))
+		where += clause + strconv.Itoa(len(args))
 	}
 	if t := c.Query("type"); t != "" {
 		add(` AND s.type = $`, t)
@@ -206,9 +214,59 @@ func (s *Service) List(c *fiber.Ctx) error {
 	if to := c.Query("to"); to != "" {
 		add(` AND s.date <= $`, to)
 	}
-	sql += ` ORDER BY s.date DESC LIMIT 100`
 
-	rows, err := s.db.Query(c.Context(), sql, args...)
+	joins := ` FROM mabar_sessions s
+		LEFT JOIN membership_periods p ON p.id = s.period_id
+		LEFT JOIN venues v ON v.id = s.venue_id`
+
+	// No paging params: keep the legacy array response (public schedule, dropdowns).
+	if c.Query("page") == "" && c.Query("page_size") == "" {
+		rows, err := s.db.Query(c.Context(),
+			`SELECT `+sessionCols+joins+where+` ORDER BY s.date DESC, s.id DESC LIMIT 100`, args...)
+		if err != nil {
+			return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not load sessions.")
+		}
+		defer rows.Close()
+		sessions := []Session{}
+		for rows.Next() {
+			if sess, err := scanSession(rows); err == nil {
+				sessions = append(sessions, sess)
+			}
+		}
+		return httpx.OK(c, http.StatusOK, sessions)
+	}
+
+	// Paged mode: page is 1-based; page_size defaults to 10 and caps at 100.
+	page := 1
+	if v, err := strconv.Atoi(c.Query("page")); err == nil && v > 0 {
+		page = v
+	}
+	pageSize := 10
+	if v, err := strconv.Atoi(c.Query("page_size")); err == nil && v > 0 {
+		pageSize = v
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+
+	var total int
+	if err := s.db.QueryRow(c.Context(), `SELECT COUNT(*)`+joins+where, args...).Scan(&total); err != nil {
+		return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not load sessions.")
+	}
+	totalPages := 0
+	if total > 0 {
+		totalPages = (total + pageSize - 1) / pageSize
+	}
+	// Clamp out-of-range pages so the last page still returns rows.
+	if totalPages > 0 && page > totalPages {
+		page = totalPages
+	}
+	offset := (page - 1) * pageSize
+	listArgs := append(append([]any{}, args...), pageSize, offset)
+	limitPH := `$` + strconv.Itoa(len(listArgs)-1)
+	offsetPH := `$` + strconv.Itoa(len(listArgs))
+	rows, err := s.db.Query(c.Context(),
+		`SELECT `+sessionCols+joins+where+` ORDER BY s.date DESC, s.id DESC LIMIT `+limitPH+` OFFSET `+offsetPH, listArgs...)
 	if err != nil {
 		return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not load sessions.")
 	}
@@ -219,7 +277,9 @@ func (s *Service) List(c *fiber.Ctx) error {
 			sessions = append(sessions, sess)
 		}
 	}
-	return httpx.OK(c, http.StatusOK, sessions)
+	return httpx.OK(c, http.StatusOK, PaginatedSessions{
+		Items: sessions, Page: page, PageSize: pageSize, Total: total, TotalPages: totalPages,
+	})
 }
 
 func (s *Service) fetch(ctx context.Context, id string) (Session, error) {
