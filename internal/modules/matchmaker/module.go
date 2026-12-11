@@ -81,6 +81,10 @@ type PlayerCount struct {
 	Played    int     `json:"played"`
 	Refereed  int     `json:"refereed"`
 	MaxPlayed *int    `json:"max_played"`
+	// Left marks a player who already went home mid-event: history stays,
+	// but the draw skips them (see match_player_departures).
+	Left   bool    `json:"left"`
+	LeftAt *string `json:"left_at"`
 }
 
 func parseTeam(raw string) []TeamPlayer {
@@ -141,6 +145,40 @@ func (s *Service) pool(ctx context.Context, eventID string) ([]poolPlayer, error
 		}
 	}
 	return pool, nil
+}
+
+// playerLeftAt loads the departure marker for one event: player_id ->
+// left_at text. A missing row means the player is still around.
+func (s *Service) playerLeftAt(ctx context.Context, eventID string) (map[string]string, error) {
+	rows, err := s.db.Query(ctx,
+		`SELECT player_id::text, left_at::text FROM match_player_departures WHERE event_id = $1`, eventID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var pid, at string
+		if err := rows.Scan(&pid, &at); err == nil {
+			out[pid] = at
+		}
+	}
+	return out, nil
+}
+
+// filterActivePool drops players marked as already left. Order is preserved:
+// the draw reads arrival order from the slice positions.
+func filterActivePool(pool []poolPlayer, left map[string]bool) []poolPlayer {
+	if len(left) == 0 {
+		return pool
+	}
+	out := make([]poolPlayer, 0, len(pool))
+	for _, p := range pool {
+		if !left[p.ID] {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func (s *Service) resolveTeams(pool []poolPlayer, t1, t2 []string) ([]TeamPlayer, []TeamPlayer, error) {
@@ -685,6 +723,7 @@ func (s *Service) playerCounts(ctx context.Context, ev MatchEvent, pool []poolPl
 			}
 		}
 	}
+	leftAt, _ := s.playerLeftAt(ctx, ev.ID)
 	arrival := map[string]int{}
 	for i, pid := range ev.PlayerIDs {
 		arrival[pid] = i + 1
@@ -705,7 +744,7 @@ func (s *Service) playerCounts(ctx context.Context, ev MatchEvent, pool []poolPl
 			v := c
 			maxPlayed = &v
 		}
-		counts = append(counts, PlayerCount{
+		pc := PlayerCount{
 			PlayerID:  p.ID,
 			Name:      p.Name,
 			Grade:     p.Grade,
@@ -714,7 +753,13 @@ func (s *Service) playerCounts(ctx context.Context, ev MatchEvent, pool []poolPl
 			Played:    pCount,
 			Refereed:  rCount,
 			MaxPlayed: maxPlayed,
-		})
+		}
+		if at, ok := leftAt[p.ID]; ok {
+			pc.Left = true
+			at := at
+			pc.LeftAt = &at
+		}
+		counts = append(counts, pc)
 	}
 	return counts, nil
 }
@@ -863,6 +908,77 @@ func (s *Service) AdjustCount(c *fiber.Ctx) error {
 	return httpx.Err(c, http.StatusNotFound, "NOT_FOUND", "Player not found in this event.")
 }
 
+// SetPlayerLeft toggles the "already left" marker for one pool player.
+// Marked players keep their row in the counts table (with left=true) but are
+// excluded from every draw until the marker is cleared. Existing match
+// cards are never rewritten.
+func (s *Service) SetPlayerLeft(c *fiber.Ctx) error {
+	id := c.Params("id")
+	playerID := c.Params("player_id")
+	var in struct {
+		Left *bool `json:"left"`
+	}
+	if err := httpx.Decode(c, &in); err != nil || in.Left == nil {
+		return httpx.Err(c, http.StatusBadRequest, "BAD_REQUEST", "left is required.")
+	}
+	if _, err := uuid.Parse(id); err != nil {
+		return httpx.WriteAppError(c, httpx.BadRequest("BAD_REQUEST", "Invalid event ID."))
+	}
+	if _, err := uuid.Parse(playerID); err != nil {
+		return httpx.WriteAppError(c, httpx.BadRequest("BAD_REQUEST", "Invalid player ID."))
+	}
+	pool, err := s.pool(c.Context(), id)
+	if err != nil {
+		return httpx.Err(c, http.StatusNotFound, "NOT_FOUND", "Event not found.")
+	}
+	inPool := false
+	for _, p := range pool {
+		if p.ID == playerID {
+			inPool = true
+			break
+		}
+	}
+	if !inPool {
+		return httpx.WriteAppError(c, httpx.Unprocessable("That player is not in this event."))
+	}
+	if *in.Left {
+		if _, err := s.db.Exec(c.Context(), `
+			INSERT INTO match_player_departures (event_id, player_id, left_at)
+			VALUES ($1, $2, now())
+			ON CONFLICT (event_id, player_id) DO UPDATE SET left_at = now()`,
+			id, playerID); err != nil {
+			return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not mark the player as left.")
+		}
+	} else if _, err := s.db.Exec(c.Context(),
+		`DELETE FROM match_player_departures WHERE event_id = $1 AND player_id = $2`,
+		id, playerID); err != nil {
+		return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not clear the left marker.")
+	}
+	var ev MatchEvent
+	var poolRaw string
+	if err := s.db.QueryRow(c.Context(),
+		`SELECT id::text, name, status, court_count, base_played, max_rounds, is_public, show_grades, use_referee, player_ids::text, source_session_id::text, created_at::text
+		 FROM match_events WHERE id = $1`, id).
+		Scan(&ev.ID, &ev.Name, &ev.Status, &ev.CourtCount, &ev.BasePlayed, &ev.MaxRounds, &ev.IsPublic, &ev.ShowGrades, &ev.UseReferee, &poolRaw, &ev.SourceSessionID, &ev.CreatedAt); err != nil {
+		return httpx.Err(c, http.StatusNotFound, "NOT_FOUND", "Event not found.")
+	}
+	_ = json.Unmarshal([]byte(poolRaw), &ev.PlayerIDs)
+	matches, err := s.listMatches(c.Context(), id)
+	if err != nil {
+		return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not load matches.")
+	}
+	counts, err := s.playerCounts(c.Context(), ev, pool, matches)
+	if err != nil {
+		return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not load play counts.")
+	}
+	for _, pc := range counts {
+		if pc.PlayerID == playerID {
+			return httpx.OK(c, http.StatusOK, pc)
+		}
+	}
+	return httpx.Err(c, http.StatusNotFound, "NOT_FOUND", "Player not found in this event.")
+}
+
 // publicEventDetail loads the read-only payload for the public live page.
 // Non-public events look exactly like missing ones.
 func (s *Service) publicEventDetail(ctx context.Context, id string) (MatchEvent, []GenMatch, []PlayerCount, error) {
@@ -949,7 +1065,11 @@ func (s *Service) PublicEvent(c *fiber.Ctx) error {
 // soft guards, and play counts. API generate, prompt preview, and manual
 // paste share it so all three see identical state.
 type genBase struct {
+	// pool holds only players still around; fullPool keeps the departed
+	// members too, so top-up auto-pull can preserve the stored pool order.
 	pool          []poolPlayer
+	fullPool      []poolPlayer
+	left          map[string]bool
 	aiPlayers     []aiPlayer
 	history       []aiHistoryMatch
 	seen          map[string]bool
@@ -993,14 +1113,26 @@ func (gb *genBase) capOf(pid string) int {
 }
 
 func (s *Service) loadGenBase(ctx context.Context, id string) (*genBase, error) {
-	pool, err := s.pool(ctx, id)
+	fullPool, err := s.pool(ctx, id)
 	if err != nil {
 		return nil, &httpx.AppError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "Event not found."}
 	}
+	// Departed players stay in the stored pool and in history, but the draw
+	// only ever sees whoever is still around: aiPlayers, referee picks,
+	// subsets and the validator all resolve against gb.pool.
+	leftAt, _ := s.playerLeftAt(ctx, id)
+	left := map[string]bool{}
+	for pid := range leftAt {
+		left[pid] = true
+	}
+	pool := filterActivePool(fullPool, left)
 	if len(pool) < 4 {
+		if len(left) > 0 {
+			return nil, httpx.Unprocessable("Hanya " + strconv.Itoa(len(pool)) + " pemain yang belum pulang — butuh minimal 4 untuk 2v2. Kembalikan pemain yang sudah pulang untuk lanjut.")
+		}
 		return nil, httpx.Unprocessable("An event needs at least 4 players for 2v2 doubles.")
 	}
-	gb := &genBase{pool: pool, seen: map[string]bool{}, playedCounts: map[string]int{}, caps: map[string]int{}}
+	gb := &genBase{pool: pool, fullPool: fullPool, left: left, seen: map[string]bool{}, playedCounts: map[string]int{}, caps: map[string]int{}}
 	// Matches per wave = courts running simultaneously (event cap, else 3).
 	gb.wavesPerRound = 3
 	_ = s.db.QueryRow(ctx,
@@ -1850,10 +1982,10 @@ func (s *Service) validateDraw(v *genValidator, ms []aiMatchup, waveBase int, st
 	if len(v.requireNewcomers) > 0 && len(used)%4 != 0 {
 		return nil, httpx.Unprocessable("AI made an incomplete top-up group. Try generating again.")
 	}
-		// Leveling (non-topup only): nobody sits out while someone who played
-		// more takes this batch. With odd pools someone must go ahead first,
-		// but a lower-played player may never be benched for a higher-played
-		// one.
+	// Leveling (non-topup only): nobody sits out while someone who played
+	// more takes this batch. With odd pools someone must go ahead first,
+	// but a lower-played player may never be benched for a higher-played
+	// one.
 	if len(v.requireNewcomers) == 0 && len(v.players) > 0 {
 		maxPlaying := -1
 		for _, ap := range v.players {
@@ -2130,19 +2262,24 @@ func (s *Service) Generate(c *fiber.Ctx) error {
 					  AND pl.status = 'ACTIVE'
 					ORDER BY a.listed_at`, *source)
 				if err == nil {
+					// The full pool (departed included) seeds the merged
+					// player_ids: rewriting it from the active pool alone
+					// would drop left players from the event entirely.
 					have := map[string]bool{}
-					for _, p := range pool {
+					for _, p := range gb.fullPool {
 						have[p.ID] = true
 					}
 					merged := []string{}
-					for _, p := range pool {
+					for _, p := range gb.fullPool {
 						merged = append(merged, p.ID)
 					}
 					added := false
 					addedIDs := []string{}
 					for rows.Next() {
 						var pid string
-						if err := rows.Scan(&pid); err == nil && !have[pid] {
+						// Attendance still says PRESENT for someone who left
+						// mid-event, so the auto-pull must not resurrect them.
+						if err := rows.Scan(&pid); err == nil && !have[pid] && !gb.left[pid] {
 							have[pid] = true
 							merged = append(merged, pid)
 							addedIDs = append(addedIDs, pid)
@@ -2156,7 +2293,8 @@ func (s *Service) Generate(c *fiber.Ctx) error {
 							`UPDATE match_events SET player_ids = $2, updated_at = now() WHERE id = $1`,
 							id, string(idsJSON)); err == nil {
 							if np, err := s.pool(c.Context(), id); err == nil {
-								pool = np
+								gb.fullPool = np
+								pool = filterActivePool(np, gb.left)
 							}
 							// Auto-pulled newcomers start from 0, not base.
 							if gb.basePlayed > 0 && len(addedIDs) > 0 {
@@ -2298,7 +2436,9 @@ func (s *Service) Generate(c *fiber.Ctx) error {
 			var ep aiEndpoint
 			var skips []string
 			strictSoft := attempt == 0 && len(softSeen) > 0
-			aiRounds, ep, skips, genErr = generateMatchups(c.Context(), s.cfg, aiPlayers, history, softHistory, 1, attempt, restNames, retryNote, pool)
+			// fullPool only names history sides in the prompt; the draw
+			// itself resolves against the active pool in the validator.
+			aiRounds, ep, skips, genErr = generateMatchups(c.Context(), s.cfg, aiPlayers, history, softHistory, 1, attempt, restNames, retryNote, gb.fullPool)
 			// Skipped primaries are worth reporting even when a fallback AI
 			// succeeds, so the UI can show why AI 1 was not used.
 			if len(skips) > 0 && aiErrMsg == "" {
@@ -2502,7 +2642,7 @@ func (s *Service) GeneratePrompt(c *fiber.Ctx) error {
 			}
 		}
 	}
-	prompt := aiSystemPrompt + "\n\n" + buildUserPrompt(promptPlayers, gb.history, gb.softHistory, 1, 0, restNames, "", gb.pool)
+	prompt := aiSystemPrompt + "\n\n" + buildUserPrompt(promptPlayers, gb.history, gb.softHistory, 1, 0, restNames, "", gb.fullPool)
 	if strategy == strategyRest {
 		prompt += "\nMode istirahat: jangan memakai pemain yang masih bermain atau baru selesai di wave terakhir. Pakai hanya daftar di atas."
 	}
@@ -2923,6 +3063,16 @@ func (s *Service) AddEventPlayers(c *fiber.Ctx) error {
 		return httpx.Err(c, http.StatusNotFound, "NOT_FOUND", "Event not found.")
 	}
 	_ = json.Unmarshal([]byte(poolRaw), &ev.PlayerIDs)
+	// Explicitly (re-)adding a player means they are around again: clear any
+	// "already left" marker so the next draw includes them. The automatic
+	// top-up pull in Generate deliberately does not do this.
+	if _, err := s.db.Exec(c.Context(), `
+		DELETE FROM match_player_departures d
+		WHERE d.event_id = $1
+		  AND EXISTS (SELECT 1 FROM unnest($2::text[]) AS u(id) WHERE u.id = d.player_id::text)`,
+		id, in.PlayerIDs); err != nil {
+		return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Pool updated, but the left marker could not be cleared.")
+	}
 	// Newcomers missed the pre-event games the base stands for, so they
 	// start from 0: book a correction of -base on top of the shared base.
 	// Only genuinely new pool members (not re-added ones), and later base

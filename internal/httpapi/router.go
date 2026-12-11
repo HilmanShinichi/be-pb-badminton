@@ -182,6 +182,7 @@ func NewRouter(deps Dependencies, cfg config.Config) *fiber.App {
 	events.Post("/:id/generate-prompt", deps.MatchMaker.GeneratePrompt)
 	events.Post("/:id/generate-manual", deps.MatchMaker.ManualGenerate)
 	events.Post("/:id/players", deps.MatchMaker.AddEventPlayers)
+	events.Patch("/:id/players/:player_id/left", deps.MatchMaker.SetPlayerLeft)
 
 	genMatches := authed.Group("/generated-matches", httpx.RequirePerm(httpx.PermMatchmaker))
 	genMatches.Post("/", deps.MatchMaker.CreateMatch)
