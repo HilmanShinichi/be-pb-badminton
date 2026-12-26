@@ -1347,3 +1347,106 @@ func formatTelegramCancelRejectedMessage(d openPlayNotificationData, isMember bo
 		formatSessionLinksLine(d),
 	)
 }
+
+// autoFillFromWaitingList promotes waiting list players to active slots when slots become available
+func (s *Service) autoFillFromWaitingList(sessionID string) {
+	ctx := context.Background()
+	
+	for {
+		// Get current session data
+		var maxMembers, maxNonMembers, maxWaitingList int
+		var opensAt, memberClosesAt, closesAt *time.Time
+		err := s.db.QueryRow(ctx, `
+			SELECT max_members, max_non_members, max_waiting_list, 
+			       registration_opens_at, member_registration_closes_at, registration_closes_at
+			FROM mabar_sessions
+			WHERE id = $1`, sessionID).Scan(&maxMembers, &maxNonMembers, &maxWaitingList, &opensAt, &memberClosesAt, &closesAt)
+		if err != nil {
+			return
+		}
+
+		// Count current registrations
+		var memberCount, nonMemberCount, waitingCount int
+		_ = s.db.QueryRow(ctx, `SELECT COUNT(*) FROM attendances WHERE session_id = $1 AND status IN ('LISTED', 'CONFIRMED', 'PRESENT') AND is_member = true`, sessionID).Scan(&memberCount)
+		_ = s.db.QueryRow(ctx, `SELECT COUNT(*) FROM attendances WHERE session_id = $1 AND status IN ('LISTED', 'CONFIRMED', 'PRESENT') AND is_member = false`, sessionID).Scan(&nonMemberCount)
+		_ = s.db.QueryRow(ctx, `SELECT COUNT(*) FROM attendances WHERE session_id = $1 AND status = 'WAITING'`, sessionID).Scan(&waitingCount)
+
+		if waitingCount == 0 {
+			return // No one in waiting list
+		}
+
+		// Calculate registration status and quotas
+		now := time.Now().UTC()
+		status := computeRegistrationStatus(opensAt, memberClosesAt, closesAt, now)
+		quotas := computeRegistrationQuotas(maxMembers, maxNonMembers, maxWaitingList, memberCount, nonMemberCount, waitingCount, status, memberClosesAt, now)
+		
+		// Check if there are available slots (member or non-member)
+		if quotas.AvailableMemberSlots <= 0 && quotas.AvailableNonMemberSlots <= 0 {
+			return // No available slots
+		}
+
+		// Find earliest waiting player
+		tx, err := s.db.Begin(ctx)
+		if err != nil {
+			return
+		}
+		defer tx.Rollback(ctx)
+
+		var attID, playerID, playerName string
+		var isMember bool
+		err = tx.QueryRow(ctx, `
+			SELECT a.id::text, a.player_id::text, p.name, a.is_member
+			FROM attendances a
+			JOIN players p ON a.player_id = p.id
+			WHERE a.session_id = $1 AND a.status = 'WAITING'
+			ORDER BY a.listed_at ASC
+			LIMIT 1
+			FOR UPDATE OF a`, sessionID).Scan(&attID, &playerID, &playerName, &isMember)
+		
+		if err != nil {
+			return // No waiting players found
+		}
+
+		// Determine target status based on available slots and member status
+		targetStatus := "PRESENT"
+		if isMember && quotas.AvailableMemberSlots > 0 {
+			targetStatus = "PRESENT"
+		} else if !isMember && quotas.AvailableNonMemberSlots > 0 {
+			targetStatus = "PRESENT"
+		} else if isMember && quotas.AvailableNonMemberSlots > 0 {
+			// Member can take non-member slot if member slots are full
+			targetStatus = "PRESENT"
+			isMember = false // Convert to non-member
+		} else {
+			return // No suitable slot
+		}
+
+		// Promote player from waiting to active
+		_, err = tx.Exec(ctx, `
+			UPDATE attendances
+			SET status = $1, is_member = $2, listed_at = now()
+			WHERE id = $3`, targetStatus, isMember, attID)
+		
+		if err != nil {
+			return
+		}
+
+		if err := tx.Commit(ctx); err != nil {
+			return
+		}
+
+		// Send notification
+		s.notifyOpenPlayAsync(sessionID, playerID, func(d openPlayNotificationData) string {
+			return joinLines(
+				"🎉 <b>Open Play — Auto-Promote dari Waiting List</b>",
+				formatSessionHeaderLines(d),
+				fmt.Sprintf("👤 Pemain: <b>%s</b> (%s)", html.EscapeString(d.PlayerName), participantTypeLabel(isMember)),
+				"✅ Status: <b>Terdaftar Aktif</b> (slot tersedia setelah update kuota)",
+				formatQuotaSummaryLines(d.Quotas),
+				formatSessionLinksLine(d),
+			)
+		})
+
+		// Continue loop to check if more players can be promoted
+	}
+}

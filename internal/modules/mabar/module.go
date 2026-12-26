@@ -482,6 +482,10 @@ func (s *Service) Update(c *fiber.Ctx) error {
 	if tag.RowsAffected() == 0 {
 		return httpx.Err(c, http.StatusNotFound, "NOT_FOUND", "Session not found.")
 	}
+
+	// AUTO-FILL: After updating slots, promote waiting list players if slots are now available
+	go s.autoFillFromWaitingList(id)
+
 	sess, _ := s.fetch(c.Context(), id)
 	return httpx.OK(c, http.StatusOK, sess)
 }
