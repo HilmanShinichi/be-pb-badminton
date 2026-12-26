@@ -1349,9 +1349,7 @@ func formatTelegramCancelRejectedMessage(d openPlayNotificationData, isMember bo
 }
 
 // autoFillFromWaitingList promotes waiting list players to active slots when slots become available
-func (s *Service) autoFillFromWaitingList(sessionID string) {
-	ctx := context.Background()
-	
+func (s *Service) autoFillFromWaitingList(ctx context.Context, sessionID string) {
 	for {
 		// Get current session data
 		var maxMembers, maxNonMembers, maxWaitingList int
@@ -1409,14 +1407,17 @@ func (s *Service) autoFillFromWaitingList(sessionID string) {
 
 		// Determine target status based on available slots and member status
 		targetStatus := "PRESENT"
+		targetIsMember := isMember
 		if isMember && quotas.AvailableMemberSlots > 0 {
+			// Member has member slot available
 			targetStatus = "PRESENT"
 		} else if !isMember && quotas.AvailableNonMemberSlots > 0 {
+			// Non-member has non-member slot available
 			targetStatus = "PRESENT"
 		} else if isMember && quotas.AvailableNonMemberSlots > 0 {
 			// Member can take non-member slot if member slots are full
 			targetStatus = "PRESENT"
-			isMember = false // Convert to non-member
+			targetIsMember = false // Convert to non-member
 		} else {
 			return // No suitable slot
 		}
@@ -1425,7 +1426,7 @@ func (s *Service) autoFillFromWaitingList(sessionID string) {
 		_, err = tx.Exec(ctx, `
 			UPDATE attendances
 			SET status = $1, is_member = $2, listed_at = now()
-			WHERE id = $3`, targetStatus, isMember, attID)
+			WHERE id = $3`, targetStatus, targetIsMember, attID)
 		
 		if err != nil {
 			return
@@ -1440,7 +1441,7 @@ func (s *Service) autoFillFromWaitingList(sessionID string) {
 			return joinLines(
 				"🎉 <b>Open Play — Auto-Promote dari Waiting List</b>",
 				formatSessionHeaderLines(d),
-				fmt.Sprintf("👤 Pemain: <b>%s</b> (%s)", html.EscapeString(d.PlayerName), participantTypeLabel(isMember)),
+				fmt.Sprintf("👤 Pemain: <b>%s</b> (%s)", html.EscapeString(d.PlayerName), participantTypeLabel(targetIsMember)),
 				"✅ Status: <b>Terdaftar Aktif</b> (slot tersedia setelah update kuota)",
 				formatQuotaSummaryLines(d.Quotas),
 				formatSessionLinksLine(d),

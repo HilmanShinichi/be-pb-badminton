@@ -484,7 +484,8 @@ func (s *Service) Update(c *fiber.Ctx) error {
 	}
 
 	// AUTO-FILL: After updating slots, promote waiting list players if slots are now available
-	go s.autoFillFromWaitingList(id)
+	// Run synchronously to ensure it completes before response
+	s.autoFillFromWaitingList(c.Context(), id)
 
 	sess, _ := s.fetch(c.Context(), id)
 	return httpx.OK(c, http.StatusOK, sess)
