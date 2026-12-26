@@ -107,30 +107,39 @@ func (s *Service) List(c *fiber.Ctx) error {
 	}
 	offset, _ := strconv.Atoi(c.Query("offset"))
 
-	sql := `SELECT id::text, name, phone, notes, status, grade, gender, created_at::text
-		FROM players WHERE status <> 'ARCHIVED'`
+	whereSQL := `WHERE status <> 'ARCHIVED'`
 	args := []any{}
 	if search != "" {
 		args = append(args, "%"+search+"%")
-		sql += ` AND (name ILIKE $` + strconv.Itoa(len(args)) + ` OR phone ILIKE $` + strconv.Itoa(len(args)) + `)`
+		whereSQL += ` AND (name ILIKE $` + strconv.Itoa(len(args)) + ` OR phone ILIKE $` + strconv.Itoa(len(args)) + `)`
 	}
 	if status != "" {
 		args = append(args, status)
-		sql += ` AND status = $` + strconv.Itoa(len(args))
+		whereSQL += ` AND status = $` + strconv.Itoa(len(args))
 	}
 	if g := strings.ToUpper(strings.TrimSpace(c.Query("grade"))); g != "" {
 		if g == "NONE" {
-			sql += ` AND grade IS NULL`
+			whereSQL += ` AND grade IS NULL`
 		} else {
 			args = append(args, g)
-			sql += ` AND grade = $` + strconv.Itoa(len(args))
+			whereSQL += ` AND grade = $` + strconv.Itoa(len(args))
 		}
 	}
 	if g := strings.ToUpper(strings.TrimSpace(c.Query("gender"))); g != "" {
 		args = append(args, g)
-		sql += ` AND gender = $` + strconv.Itoa(len(args))
+		whereSQL += ` AND gender = $` + strconv.Itoa(len(args))
 	}
-	sql += ` ORDER BY name LIMIT ` + strconv.Itoa(limit) + ` OFFSET ` + strconv.Itoa(offset)
+
+	// Get total count
+	countSQL := `SELECT COUNT(*) FROM players ` + whereSQL
+	var total int
+	if err := s.db.QueryRow(c.Context(), countSQL, args...).Scan(&total); err != nil {
+		return httpx.Err(c, http.StatusInternalServerError, "INTERNAL_ERROR", "Could not count players.")
+	}
+
+	// Get paginated data
+	sql := `SELECT id::text, name, phone, notes, status, grade, gender, created_at::text
+		FROM players ` + whereSQL + ` ORDER BY name LIMIT ` + strconv.Itoa(limit) + ` OFFSET ` + strconv.Itoa(offset)
 
 	rows, err := s.db.Query(c.Context(), sql, args...)
 	if err != nil {
@@ -145,7 +154,7 @@ func (s *Service) List(c *fiber.Ctx) error {
 			players = append(players, p)
 		}
 	}
-	return httpx.OKWithMeta(c, http.StatusOK, players, map[string]any{"limit": limit, "offset": offset})
+	return httpx.OKWithMeta(c, http.StatusOK, players, map[string]any{"limit": limit, "offset": offset, "total": total})
 }
 
 func (s *Service) Get(c *fiber.Ctx) error {
