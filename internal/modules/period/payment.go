@@ -74,9 +74,10 @@ type PeriodRegistrationInfo struct {
 }
 
 type RegistrationPlayer struct {
-	ID    string  `json:"id"`
-	Name  string  `json:"name"`
-	Phone *string `json:"phone"`
+	ID     string  `json:"id"`
+	Name   string  `json:"name"`
+	Gender *string `json:"gender"`
+	Phone  *string `json:"phone"`
 }
 
 // ExpireStalePayments updates all WAITING_PAYMENT payments past their expires_at to FAILED.
@@ -135,7 +136,7 @@ func (s *Service) GetRegistrationInfo(c *fiber.Ctx) error {
 	eligiblePlayers := []RegistrationPlayer{}
 	if p.Status == "ACTIVE" {
 		plRows, err := s.db.Query(c.Context(), `
-			SELECT p.id::text, p.name, p.phone
+			SELECT p.id::text, p.name, p.gender, p.phone
 			FROM players p
 			WHERE p.status = 'ACTIVE'
 			  AND p.id NOT IN (
@@ -146,7 +147,7 @@ func (s *Service) GetRegistrationInfo(c *fiber.Ctx) error {
 			defer plRows.Close()
 			for plRows.Next() {
 				var rp RegistrationPlayer
-				if err := plRows.Scan(&rp.ID, &rp.Name, &rp.Phone); err == nil {
+				if err := plRows.Scan(&rp.ID, &rp.Name, &rp.Gender, &rp.Phone); err == nil {
 					eligiblePlayers = append(eligiblePlayers, rp)
 				}
 			}
@@ -256,7 +257,7 @@ func (s *Service) ListRegistrationPlayers(c *fiber.Ctx) error {
 	}
 
 	rows, err := s.db.Query(c.Context(), `
-		SELECT p.id::text, p.name, p.phone
+		SELECT p.id::text, p.name, p.gender, p.phone
 		FROM players p
 		WHERE p.status = 'ACTIVE'
 		  AND p.id NOT IN (
@@ -272,7 +273,7 @@ func (s *Service) ListRegistrationPlayers(c *fiber.Ctx) error {
 	players := []RegistrationPlayer{}
 	for rows.Next() {
 		var pl RegistrationPlayer
-		if err := rows.Scan(&pl.ID, &pl.Name, &pl.Phone); err == nil {
+		if err := rows.Scan(&pl.ID, &pl.Name, &pl.Gender, &pl.Phone); err == nil {
 			players = append(players, pl)
 		}
 	}
@@ -395,11 +396,11 @@ func (s *Service) InitiatePayment(c *fiber.Ctx) error {
 		}
 	}
 
-	// Generate random 3-digit code between 1 and 999
+	// Generate random unique code between 1 and 500
 	uniqueCode := 0
 	for attempt := 0; attempt < 50; attempt++ {
-		n, _ := rand.Int(rand.Reader, big.NewInt(999))
-		cCandidate := int(n.Int64()) + 1 // 1..999
+		n, _ := rand.Int(rand.Reader, big.NewInt(500))
+		cCandidate := int(n.Int64()) + 1 // 1..500
 		if !usedCodes[cCandidate] {
 			uniqueCode = cCandidate
 			break
@@ -1216,9 +1217,10 @@ func formatTelegramMemberWaitingPaymentMessage(d memberPaymentNotificationData) 
 		deadlineLine = fmt.Sprintf("⏰ Batas Bayar: <b>%s</b>", html.EscapeString(formatWIBDateTime(*d.ExpiresAt)))
 	}
 	return joinNotificationLines(
-		"⏳ <b>Pendaftaran Member — Menunggu Pembayaran</b>",
+		"🏸 <b>Pendaftaran Member — Pemain Mendaftar</b>",
 		fmt.Sprintf("📅 Periode: <b>%s</b>", html.EscapeString(d.PeriodName)),
 		fmt.Sprintf("👤 Pemain: <b>%s</b>", html.EscapeString(d.PlayerName)),
+		"🏷 Status: <b>Menunggu Pembayaran</b>",
 		fmt.Sprintf("💳 Nominal: <b>%s</b> (kode unik <code>+%03d</code>)", html.EscapeString(formatRupiahID(d.TotalAmount)), d.UniqueCode),
 		deadlineLine,
 		formatMemberQuotaSummary(d),

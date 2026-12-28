@@ -134,6 +134,7 @@ func TestMemberPaymentTelegramFormatters(t *testing.T) {
 	t.Run("waiting payment message formats rupiah, wib, and links", func(t *testing.T) {
 		msg := formatTelegramMemberWaitingPaymentMessage(sample)
 		for _, want := range []string{
+			"Pemain Mendaftar",
 			"Menunggu Pembayaran",
 			"Desember 2026",
 			"Budi &amp; Co",
