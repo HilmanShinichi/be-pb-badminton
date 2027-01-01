@@ -64,6 +64,7 @@ type RegistrationPeriodMember struct {
 	IsRegistered     bool    `json:"is_registered"`
 	IsAbsent         bool    `json:"is_absent"`
 	CommitmentFee    int64   `json:"commitment_fee"`
+	NoShowCount      int     `json:"no_show_count"`
 }
 
 type RegistrationNonMemberPlayer struct {
@@ -71,6 +72,7 @@ type RegistrationNonMemberPlayer struct {
 	Name         string  `json:"name"`
 	Gender       *string `json:"gender"`
 	IsRegistered bool    `json:"is_registered"`
+	NoShowCount  int     `json:"no_show_count"`
 }
 
 type ParticipantItem struct {
@@ -262,7 +264,9 @@ func (s *Service) GetRegistrationInfo(c *fiber.Ctx) error {
 		rows, err := s.db.Query(c.Context(), `
 			SELECT pl.id::text, pl.name, pl.gender, pl.phone, COALESCE(a.status, 'NOT_LISTED'),
 			       EXISTS(SELECT 1 FROM absent ab WHERE ab.session_id = $1 AND ab.player_id = pl.id),
-			       m.commitment_fee
+			       m.commitment_fee,
+			       (SELECT COUNT(*) FROM attendances ns
+			        WHERE ns.player_id = pl.id AND ns.status = 'NO_SHOW' AND ns.session_id <> $1)
 			FROM memberships m
 			JOIN players pl ON pl.id = m.player_id
 			LEFT JOIN attendances a ON a.session_id = $1 AND a.player_id = pl.id
@@ -272,7 +276,7 @@ func (s *Service) GetRegistrationInfo(c *fiber.Ctx) error {
 			defer rows.Close()
 			for rows.Next() {
 				var pm RegistrationPeriodMember
-				if err := rows.Scan(&pm.ID, &pm.Name, &pm.Gender, &pm.Phone, &pm.AttendanceStatus, &pm.IsAbsent, &pm.CommitmentFee); err == nil {
+				if err := rows.Scan(&pm.ID, &pm.Name, &pm.Gender, &pm.Phone, &pm.AttendanceStatus, &pm.IsAbsent, &pm.CommitmentFee, &pm.NoShowCount); err == nil {
 					pm.IsRegistered = pm.AttendanceStatus == "LISTED" || pm.AttendanceStatus == "CONFIRMED" || pm.AttendanceStatus == "PRESENT" || pm.AttendanceStatus == "WAITING"
 					periodMembers = append(periodMembers, pm)
 				}
@@ -286,7 +290,9 @@ func (s *Service) GetRegistrationInfo(c *fiber.Ctx) error {
 	var nmErr error
 	if sess.PeriodID != nil {
 		nmRows, nmErr = s.db.Query(c.Context(), `
-			SELECT pl.id::text, pl.name, pl.gender, COALESCE(a.status, 'NOT_LISTED')
+			SELECT pl.id::text, pl.name, pl.gender, COALESCE(a.status, 'NOT_LISTED'),
+			       (SELECT COUNT(*) FROM attendances ns
+			        WHERE ns.player_id = pl.id AND ns.status = 'NO_SHOW' AND ns.session_id <> $1)
 			FROM players pl
 			LEFT JOIN attendances a ON a.session_id = $1 AND a.player_id = pl.id
 			WHERE pl.status <> 'ARCHIVED'
@@ -300,7 +306,9 @@ func (s *Service) GetRegistrationInfo(c *fiber.Ctx) error {
 			ORDER BY pl.name ASC`, id, *sess.PeriodID)
 	} else {
 		nmRows, nmErr = s.db.Query(c.Context(), `
-			SELECT pl.id::text, pl.name, pl.gender, COALESCE(a.status, 'NOT_LISTED')
+			SELECT pl.id::text, pl.name, pl.gender, COALESCE(a.status, 'NOT_LISTED'),
+			       (SELECT COUNT(*) FROM attendances ns
+			        WHERE ns.player_id = pl.id AND ns.status = 'NO_SHOW' AND ns.session_id <> $1)
 			FROM players pl
 			LEFT JOIN attendances a ON a.session_id = $1 AND a.player_id = pl.id
 			WHERE pl.status <> 'ARCHIVED'
@@ -311,7 +319,7 @@ func (s *Service) GetRegistrationInfo(c *fiber.Ctx) error {
 		for nmRows.Next() {
 			var nm RegistrationNonMemberPlayer
 			var attStatus string
-			if err := nmRows.Scan(&nm.ID, &nm.Name, &nm.Gender, &attStatus); err == nil {
+			if err := nmRows.Scan(&nm.ID, &nm.Name, &nm.Gender, &attStatus, &nm.NoShowCount); err == nil {
 				nm.IsRegistered = attStatus == "LISTED" || attStatus == "CONFIRMED" || attStatus == "PRESENT" || attStatus == "WAITING"
 				nonMemberPlayers = append(nonMemberPlayers, nm)
 			}
@@ -1377,7 +1385,7 @@ func (s *Service) autoFillFromWaitingList(ctx context.Context, sessionID string)
 		now := time.Now().UTC()
 		status := computeRegistrationStatus(opensAt, memberClosesAt, closesAt, now)
 		quotas := computeRegistrationQuotas(maxMembers, maxNonMembers, maxWaitingList, memberCount, nonMemberCount, waitingCount, status, memberClosesAt, now)
-		
+
 		// Check if there are available slots (member or non-member)
 		if quotas.AvailableMemberSlots <= 0 && quotas.AvailableNonMemberSlots <= 0 {
 			return // No available slots
@@ -1400,7 +1408,7 @@ func (s *Service) autoFillFromWaitingList(ctx context.Context, sessionID string)
 			ORDER BY a.listed_at ASC
 			LIMIT 1
 			FOR UPDATE OF a`, sessionID).Scan(&attID, &playerID, &playerName, &isMember)
-		
+
 		if err != nil {
 			return // No waiting players found
 		}
@@ -1427,7 +1435,7 @@ func (s *Service) autoFillFromWaitingList(ctx context.Context, sessionID string)
 			UPDATE attendances
 			SET status = $1, is_member = $2, listed_at = now()
 			WHERE id = $3`, targetStatus, targetIsMember, attID)
-		
+
 		if err != nil {
 			return
 		}
